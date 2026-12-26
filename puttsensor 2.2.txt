@@ -1,0 +1,1224 @@
+/*
+============================================================
+ PUTT SENSOR v2.2 - ENLACE C
+ ESP32-C3 SUPER MINI | Arduino ESP32 Core 3.3.7
+
+ Hardware conservado:
+ - LM393 DO GPIO1 (RISING)
+ - BMI160 SDA GPIO4 / SCL GPIO3, direccion 0x68
+ - LED integrado GPIO8
+ - RGB HW-478: R GPIO5, G GPIO6, B GPIO7 (activo HIGH)
+
+ Deteccion conservada de v2.0:
+ - Alineacion: 500 ms
+ - Salida READY: 1800 ms
+ - Tolerancia X/Y: +/-10 grados
+ - Bloqueo entre impactos: 350 ms
+ - Lectura IMU: 20 ms
+
+ Enlace C:
+ - Pausa conserva RID y borra ARM.
+ - Reanudacion: mismo RID + ARM nuevo; N reinicia en cero.
+ - FIN es terminal hasta nueva ronda.
+ - INICIO se confirma antes de procesar ESTADO_PUTTER.
+ - ACK critico: 700 ms + 2 reintentos.
+============================================================
+*/
+
+#include <Wire.h>
+#include <math.h>
+#include <string.h>
+#include <esp_system.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+// -------------------- Hardware / BLE -----------------------
+
+#define PIN_IMPACTO 1
+#define PIN_SDA 4
+#define PIN_SCL 3
+#define LED_INTEGRADO 8
+#define LED_ROJO 5
+#define LED_VERDE 6
+#define LED_AZUL 7
+#define LED_ACTIVO_ALTO true
+
+#define BMI160_ADDR 0x68
+#define BMI160_CHIP_ID 0x00
+#define BMI160_ACC_DATA 0x12
+#define BMI160_ACC_CONF 0x40
+#define BMI160_ACC_RANGE 0x41
+#define BMI160_CMD 0x7E
+#define BMI160_ID 0xD1
+
+#define NOMBRE_BLE "PG360-P01"
+#define ID_PUTTER "PG-P01"
+#define VERSION_FW "2.2.0"
+
+#define SERVICE_UUID "81305922-097d-4aac-abfb-e718c7621463"
+#define RX_UUID      "cc1ac39d-c949-46c1-ba6e-66739d143d71"
+#define TX_UUID      "5c1c298e-6e25-4b91-996d-37167a4b1215"
+
+BLEServer *pServer = nullptr;
+BLECharacteristic *pRX = nullptr;
+BLECharacteristic *pTX = nullptr;
+
+volatile bool bleConnected = false;
+volatile bool conexionPendiente = false;
+volatile bool desconexionPendiente = false;
+bool publicidadActiva = false;
+bool inicioEnviado = false;
+bool sesionIniciada = false;
+bool linkFault = false;
+
+String bootID;
+uint32_t secuencia = 0;
+uint16_t frameID = 0;
+unsigned long tiempoConexion = 0;
+unsigned long ultimoLatido = 0;
+unsigned long ultimoRX = 0;
+
+// -------------------- Deteccion ----------------------------
+
+const unsigned long TIEMPO_ALINEACION = 500;
+const unsigned long TIEMPO_SALIDA = 1800;
+const unsigned long BLOQUEO_IMPACTO = 350;
+const unsigned long INTERVALO_LECTURA = 20;
+const float TOLERANCIA_X = 10.0;
+const float TOLERANCIA_Y = 10.0;
+
+volatile bool impactoPendiente = false;
+bool calibrado = false;
+bool listo = false;
+bool imuIniciada = false;
+
+float referenciaX = 0, referenciaY = 0;
+float anguloX = 0, anguloY = 0;
+unsigned long tiempoInicioAlineacion = 0;
+unsigned long tiempoSalida = 0;
+unsigned long ultimoImpacto = 0;
+unsigned long ultimaLectura = 0;
+
+float sumaX = 0, sumaY = 0;
+int muestrasCalibracion = 0;
+unsigned long ultimaMuestraCalibracion = 0;
+
+// -------------------- Estado de juego ----------------------
+
+enum EstadoJuego {
+  JUEGO_REPOSO,
+  JUEGO_RONDA_LISTA,
+  JUEGO_CORRIENDO,
+  JUEGO_PAUSA,
+  JUEGO_FIN,
+  JUEGO_FALLA
+};
+
+EstadoJuego estadoJuego = JUEGO_REPOSO;
+String ridActual = "";
+String armActual = "";
+String armAnteriorPausa = "";
+uint32_t numeroGolpe = 0;
+
+uint32_t colaGolpes[16];
+uint8_t cabezaGolpes = 0, colaGolpesFin = 0, cantidadGolpes = 0;
+
+void actualizarIndicadorReady();
+void limpiarColaGolpes();
+
+enum EstadoSistema {
+  ESPERANDO_BLE,
+  CALIBRANDO_IMU,
+  OPERANDO,
+  ERROR_SENSOR
+};
+
+EstadoSistema estadoSistema = ESPERANDO_BLE;
+
+// -------------------- Indicadores --------------------------
+
+enum EstadoIndicador {
+  IND_NARANJA, IND_VERDE, IND_AZUL,
+  IND_MORADO, IND_APAGADO, IND_ROJO
+};
+
+EstadoIndicador indicador = IND_NARANJA;
+bool azulBlinkActivo = false;
+bool estadoAzulBlink = false;
+int destellosAzules = 0;
+unsigned long tiempoAzulBlink = 0;
+const unsigned long DURACION_DESTELLO = 250;
+
+void controlarLEDIntegrado(bool encendido) {
+  digitalWrite(LED_INTEGRADO,
+    LED_ACTIVO_ALTO ? (encendido ? HIGH : LOW)
+                   : (encendido ? LOW : HIGH));
+}
+
+void apagarRGB() {
+  digitalWrite(LED_ROJO, LOW);
+  digitalWrite(LED_VERDE, LOW);
+  digitalWrite(LED_AZUL, LOW);
+}
+
+void mostrarRGB(bool r, bool g, bool b) {
+  digitalWrite(LED_ROJO, r ? HIGH : LOW);
+  digitalWrite(LED_VERDE, g ? HIGH : LOW);
+  digitalWrite(LED_AZUL, b ? HIGH : LOW);
+}
+
+void establecerIndicador(EstadoIndicador nuevo) {
+  if (indicador == nuevo && !azulBlinkActivo) return;
+  indicador = nuevo;
+  azulBlinkActivo = false;
+
+  switch (nuevo) {
+    case IND_NARANJA: mostrarRGB(true, true, false); break;
+    case IND_VERDE:   mostrarRGB(false, true, false); break;
+    case IND_AZUL:    mostrarRGB(false, false, true); break;
+    case IND_MORADO:  mostrarRGB(true, false, true); break;
+    case IND_APAGADO: apagarRGB(); break;
+    case IND_ROJO:    mostrarRGB(true, false, false); break;
+  }
+}
+
+void iniciarDosDestellos() {
+  destellosAzules = 0;
+  estadoAzulBlink = true;
+  azulBlinkActivo = true;
+  indicador = IND_AZUL;
+  tiempoAzulBlink = millis();
+  mostrarRGB(false, false, true);
+}
+
+void actualizarDestellos() {
+  if (!azulBlinkActivo) return;
+  if (millis() - tiempoAzulBlink < DURACION_DESTELLO) return;
+
+  tiempoAzulBlink = millis();
+  estadoAzulBlink = !estadoAzulBlink;
+
+  if (estadoAzulBlink) {
+    mostrarRGB(false, false, true);
+  } else {
+    apagarRGB();
+    destellosAzules++;
+    if (destellosAzules >= 2) {
+      azulBlinkActivo = false;
+      Serial.println("DOS DESTELLOS COMPLETADOS");
+      actualizarIndicadorReady();
+    }
+  }
+}
+
+void actualizarIndicadorReady() {
+  if (estadoSistema == ERROR_SENSOR || linkFault || estadoJuego == JUEGO_FALLA) {
+    establecerIndicador(IND_ROJO);
+    return;
+  }
+  if (estadoJuego == JUEGO_PAUSA) {
+    establecerIndicador(IND_MORADO);
+    return;
+  }
+  if (estadoJuego == JUEGO_FIN) {
+    establecerIndicador(IND_APAGADO);
+    return;
+  }
+  if (!bleConnected || estadoSistema != OPERANDO) return;
+  if (azulBlinkActivo) return;
+
+  establecerIndicador(listo ? IND_APAGADO : IND_AZUL);
+}
+
+void actualizarLEDIntegrado() {
+  bool encender = listo &&
+    (estadoJuego == JUEGO_RONDA_LISTA || estadoJuego == JUEGO_CORRIENDO) &&
+    estadoSistema == OPERANDO && bleConnected && !linkFault;
+  controlarLEDIntegrado(encender);
+}
+
+// -------------------- Interrupcion -------------------------
+
+void IRAM_ATTR detectarImpacto() {
+  impactoPendiente = true;
+}
+
+// -------------------- BMI160 --------------------------------
+
+void escribirBMI(uint8_t reg, uint8_t valor) {
+  Wire.beginTransmission(BMI160_ADDR);
+  Wire.write(reg);
+  Wire.write(valor);
+  Wire.endTransmission();
+}
+
+bool leerRegistroBMI(uint8_t reg, uint8_t &valor) {
+  Wire.beginTransmission(BMI160_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)BMI160_ADDR, (uint8_t)1) != 1) return false;
+  valor = Wire.read();
+  return true;
+}
+
+bool iniciarBMI160() {
+  uint8_t chipID = 0;
+  if (!leerRegistroBMI(BMI160_CHIP_ID, chipID) || chipID != BMI160_ID) {
+    Serial.println("BMI160 SIN RESPUESTA O CHIP ID INCORRECTO");
+    return false;
+  }
+
+  escribirBMI(BMI160_CMD, 0xB6);
+  delay(100);
+  escribirBMI(BMI160_CMD, 0x11);
+  delay(100);
+  escribirBMI(BMI160_ACC_CONF, 0x28);
+  escribirBMI(BMI160_ACC_RANGE, 0x03);
+  delay(100);
+
+  Serial.println("BMI160 INICIALIZADO");
+  return true;
+}
+
+bool leerAcelerometro(float &ax, float &ay, float &az) {
+  Wire.beginTransmission(BMI160_ADDR);
+  Wire.write(BMI160_ACC_DATA);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)BMI160_ADDR, (uint8_t)6) != 6) return false;
+
+  uint8_t xL = Wire.read(), xH = Wire.read();
+  uint8_t yL = Wire.read(), yH = Wire.read();
+  uint8_t zL = Wire.read(), zH = Wire.read();
+
+  int16_t rawX = (int16_t)((xH << 8) | xL);
+  int16_t rawY = (int16_t)((yH << 8) | yL);
+  int16_t rawZ = (int16_t)((zH << 8) | zL);
+
+  ax = rawX / 16384.0;
+  ay = rawY / 16384.0;
+  az = rawZ / 16384.0;
+  return true;
+}
+
+bool calcularAngulos() {
+  float ax, ay, az;
+  if (!leerAcelerometro(ax, ay, az)) return false;
+
+  anguloX = atan2(ay, az) * 180.0 / PI;
+  anguloY = atan2(-ax, sqrt(ay * ay + az * az)) * 180.0 / PI;
+  return true;
+}
+
+// -------------------- Calibracion --------------------------
+
+void iniciarCalibracion() {
+  sumaX = sumaY = 0;
+  muestrasCalibracion = 0;
+  ultimaMuestraCalibracion = 0;
+  calibrado = false;
+  listo = false;
+  tiempoInicioAlineacion = 0;
+  tiempoSalida = 0;
+  controlarLEDIntegrado(false);
+  estadoSistema = CALIBRANDO_IMU;
+  establecerIndicador(IND_AZUL);
+  Serial.println("CALIBRANDO BMI160");
+}
+
+void actualizarCalibracion() {
+  if (millis() - ultimaMuestraCalibracion < 10) return;
+  ultimaMuestraCalibracion = millis();
+
+  if (!calcularAngulos()) {
+    estadoSistema = ERROR_SENSOR;
+    establecerIndicador(IND_ROJO);
+    Serial.println("ERROR LEYENDO BMI160");
+    return;
+  }
+
+  sumaX += anguloX;
+  sumaY += anguloY;
+  muestrasCalibracion++;
+
+  if (muestrasCalibracion < 100) return;
+
+  referenciaX = sumaX / muestrasCalibracion;
+  referenciaY = sumaY / muestrasCalibracion;
+  calibrado = true;
+  estadoSistema = OPERANDO;
+
+  Serial.println("CALIBRACION COMPLETADA");
+  Serial.print("Referencia X: "); Serial.println(referenciaX);
+  Serial.print("Referencia Y: "); Serial.println(referenciaY);
+
+  iniciarDosDestellos();
+}
+
+// -------------------- JSON / utilidades --------------------
+
+String obtenerStringJSON(const String &json, const char *clave) {
+  String buscar = "\"" + String(clave) + "\":\"";
+  int inicio = json.indexOf(buscar);
+  if (inicio < 0) return "";
+  inicio += buscar.length();
+  int fin = json.indexOf("\"", inicio);
+  if (fin < 0) return "";
+  return json.substring(inicio, fin);
+}
+
+uint32_t obtenerNumeroJSON(const String &json, const char *clave) {
+  String buscar = "\"" + String(clave) + "\":";
+  int inicio = json.indexOf(buscar);
+  if (inicio < 0) return 0;
+  inicio += buscar.length();
+  while (inicio < json.length() && (json[inicio] == ' ' || json[inicio] == '\t')) inicio++;
+  return (uint32_t)json.substring(inicio).toInt();
+}
+
+bool esHexadecimal(const String &valor, int longitud) {
+  if (valor.length() != longitud) return false;
+  for (int i = 0; i < longitud; i++) {
+    char c = valor[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+          (c >= 'A' && c <= 'F'))) return false;
+  }
+  return true;
+}
+
+String crearBootID() {
+  char buffer[9];
+  snprintf(buffer, sizeof(buffer), "%08lx", (unsigned long)esp_random());
+  return String(buffer);
+}
+
+uint32_t siguienteSecuencia() {
+  secuencia++;
+  if (secuencia == 0) secuencia = 1;
+  return secuencia;
+}
+
+String construirMensaje(const String &tipo, const String &datos) {
+  String json = "{";
+  json += "\"v\":1,";
+  json += "\"t\":\"" + tipo + "\",";
+  json += "\"src\":\"putter\",";
+  json += "\"boot\":\"" + bootID + "\",";
+  json += "\"seq\":" + String(siguienteSecuencia()) + ",";
+  json += "\"ms\":" + String((uint32_t)millis()) + ",";
+  json += "\"d\":" + datos + "}";
+  return json;
+}
+
+// -------------------- Framing BLE --------------------------
+
+const uint8_t DATOS_FRAGMENTO = 16;
+const uint8_t MAX_FRAGMENTOS = 16;
+
+void transmitirFramed(const String &json) {
+  if (!bleConnected || pTX == nullptr) return;
+
+  String trama = json + "\n";
+  if (trama.length() > 256) {
+    Serial.println("ERROR: JSON MAYOR A 256 BYTES");
+    return;
+  }
+
+  uint8_t total = (trama.length() + DATOS_FRAGMENTO - 1) / DATOS_FRAGMENTO;
+  if (total < 1 || total > MAX_FRAGMENTOS) return;
+
+  uint16_t fid = frameID++;
+  for (uint8_t idx = 0; idx < total; idx++) {
+    uint8_t paquete[20] = {0};
+    paquete[0] = fid & 0xFF;
+    paquete[1] = (fid >> 8) & 0xFF;
+    paquete[2] = idx;
+    paquete[3] = total;
+
+    uint16_t offset = idx * DATOS_FRAGMENTO;
+    uint8_t cantidad = min((int)DATOS_FRAGMENTO,
+                           (int)(trama.length() - offset));
+    for (uint8_t i = 0; i < cantidad; i++) paquete[4 + i] = trama[offset + i];
+
+    pTX->setValue(paquete, 4 + cantidad);
+    pTX->notify();
+    delay(8);
+  }
+}
+
+// -------------------- Criticos / ACK ----------------------
+
+bool mensajePendiente = false;
+String jsonPendiente = "";
+uint32_t seqPendiente = 0;
+uint32_t seqInicio = 0;
+uint32_t seqUltimoInicioAgotado = 0;
+uint8_t reintentos = 0;
+unsigned long ultimoEnvioCritico = 0;
+const unsigned long TIMEOUT_ACK = 3500;
+const uint8_t MAX_REINTENTOS = 2;
+
+uint32_t secuenciaDeMensaje(const String &json) {
+  return obtenerNumeroJSON(json, "seq");
+}
+
+bool enviarCritico(const String &json) {
+  if (mensajePendiente || !bleConnected) return false;
+  jsonPendiente = json;
+  seqPendiente = secuenciaDeMensaje(json);
+  mensajePendiente = true;
+  reintentos = 0;
+  transmitirFramed(json);
+  ultimoEnvioCritico = millis();
+  return true;
+}
+
+void enviarACK(uint32_t ref) {
+  transmitirFramed(construirMensaje("ACK", "{\"ref\":" + String(ref) + "}"));
+}
+
+void enviarNACK(uint32_t ref, const String &motivo) {
+  transmitirFramed(construirMensaje("NACK",
+    "{\"ref\":" + String(ref) + ",\"motivo\":\"" + motivo + "\"}"));
+}
+
+void revisarReintentos() {
+  if (!mensajePendiente || millis() - ultimoEnvioCritico < TIMEOUT_ACK) return;
+
+  if (reintentos < MAX_REINTENTOS) {
+    reintentos++;
+    Serial.print("REINTENTO CRITICO: ");
+    Serial.println(reintentos);
+    transmitirFramed(jsonPendiente); // mismo JSON/seq, nuevo fid
+    ultimoEnvioCritico = millis();
+    return;
+  }
+
+  Serial.println("ERROR: ACK AGOTADO");
+  if (seqPendiente == seqInicio) seqUltimoInicioAgotado = seqInicio;
+
+  mensajePendiente = false;
+  jsonPendiente = "";
+  linkFault = true;
+  estadoJuego = JUEGO_FALLA;
+  listo = false;
+  armActual = "";
+  controlarLEDIntegrado(false);
+  establecerIndicador(IND_ROJO);
+}
+
+void enviarInicio() {
+  String datos = "{\"id\":\"" + String(ID_PUTTER) +
+                 "\",\"fw\":\"" + String(VERSION_FW) +
+                 "\",\"proto\":1}";
+  String json = construirMensaje("INICIO", datos);
+  if (enviarCritico(json)) {
+    inicioEnviado = true;
+    seqInicio = seqPendiente;
+    Serial.println("INICIO ENVIADO");
+  }
+}
+
+// -------------------- Mensajes informativos ----------------
+
+String nombreEstadoJuego() {
+  switch (estadoJuego) {
+    case JUEGO_REPOSO: return "reposo";
+    case JUEGO_RONDA_LISTA: return "ronda_lista";
+    case JUEGO_CORRIENDO: return "corriendo";
+    case JUEGO_PAUSA: return "pausa";
+    case JUEGO_FIN: return "fin";
+    case JUEGO_FALLA: return "falla";
+  }
+  return "falla";
+}
+
+void enviarLatido() {
+  if (!sesionIniciada || !bleConnected || millis() - ultimoLatido < 1000) return;
+  ultimoLatido = millis();
+
+  String datos = "{\"estado\":\"" + nombreEstadoJuego() +
+    "\",\"rid\":\"" + ridActual +
+    "\",\"arm\":\"" + armActual +
+    "\",\"ultimo\":" + String(numeroGolpe) + "}";
+
+  transmitirFramed(construirMensaje("LATIDO", datos));
+}
+
+void enviarError(const String &codigo) {
+  String json = construirMensaje("ERROR", "{\"cod\":\"" + codigo + "\"}");
+  enviarCritico(json);
+}
+
+void enviarDiagnostico() {
+  uint8_t chip = 0;
+  bool imuOK = leerRegistroBMI(BMI160_CHIP_ID, chip) && chip == BMI160_ID;
+  String datos = "{\"imu_ok\":" + String(imuOK ? 1 : 0) +
+    ",\"impacto_nivel\":" + String(digitalRead(PIN_IMPACTO) ? 1 : 0) + "}";
+  enviarCritico(construirMensaje("DIAGNOSTICO", datos));
+}
+
+// -------------------- Recepcion / reensamblado --------------
+
+String rxBuffer = "";
+uint16_t rxFID = 0;
+uint8_t rxTotal = 0, rxSiguiente = 0;
+bool rxEnProceso = false;
+volatile bool rxMensajeListo = false;
+String jsonRecibido = "";
+unsigned long tiempoRX = 0;
+
+String mensajeDiferido = "";
+bool hayMensajeDiferido = false;
+
+class CallbacksRX : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) override {
+    String valor = characteristic->getValue();
+    if (valor.length() < 5) return;
+
+    const uint8_t *p = (const uint8_t *)valor.c_str();
+    uint16_t fid = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    uint8_t idx = p[2];
+    uint8_t total = p[3];
+
+    if (total < 1 || total > MAX_FRAGMENTOS || idx >= total) {
+      rxEnProceso = false;
+      rxBuffer = "";
+      return;
+    }
+
+    if (idx == 0) {
+      rxBuffer = "";
+      rxFID = fid;
+      rxTotal = total;
+      rxSiguiente = 0;
+      rxEnProceso = true;
+    }
+
+    if (!rxEnProceso || fid != rxFID || total != rxTotal || idx != rxSiguiente) {
+      rxEnProceso = false;
+      rxBuffer = "";
+      Serial.println("RX FRAGMENTO FUERA DE ORDEN");
+      return;
+    }
+
+    for (size_t i = 4; i < valor.length(); i++) rxBuffer += (char)p[i];
+    rxSiguiente++;
+    tiempoRX = millis();
+
+    if (rxSiguiente == rxTotal) {
+      if (rxBuffer.length() > 0 && rxBuffer.endsWith("\n") &&
+          rxBuffer.length() <= 256) {
+        rxBuffer.remove(rxBuffer.length() - 1);
+        jsonRecibido = rxBuffer;
+        rxMensajeListo = true;
+        ultimoRX = millis();
+      }
+      rxEnProceso = false;
+    }
+  }
+};
+
+// -------------------- Estado putter ------------------------
+
+bool ventanaValida(const String &rid, const String &arm) {
+  return esHexadecimal(rid, 16) && esHexadecimal(arm, 8);
+}
+
+void limpiarReady() {
+  listo = false;
+  tiempoInicioAlineacion = 0;
+  tiempoSalida = 0;
+  controlarLEDIntegrado(false);
+}
+
+void limpiarColaGolpes() {
+  cantidadGolpes = 0;
+  cabezaGolpes = 0;
+  colaGolpesFin = 0;
+}
+
+void desarmarPutter(EstadoJuego nuevoEstado, bool conservarRID) {
+  estadoJuego = nuevoEstado;
+  if (!conservarRID) ridActual = "";
+  armActual = "";
+  limpiarReady();
+  actualizarIndicadorReady();
+}
+
+void procesarEstadoPutter(const String &json, uint32_t seqPi) {
+  String nuevoEstado = obtenerStringJSON(json, "estado");
+  String nuevoRID = obtenerStringJSON(json, "rid");
+  String nuevoARM = obtenerStringJSON(json, "arm");
+
+  if (nuevoEstado == "reposo") {
+    if (nuevoRID != "" || nuevoARM != "") {
+      enviarNACK(seqPi, "datos_invalidos"); return;
+    }
+    desarmarPutter(JUEGO_REPOSO, false);
+    armAnteriorPausa = "";
+    numeroGolpe = 0;
+    limpiarColaGolpes();
+
+  } else if (nuevoEstado == "ronda_lista") {
+    if (!ventanaValida(nuevoRID, nuevoARM)) {
+      enviarNACK(seqPi, "arm_invalido"); return;
+    }
+    if (estadoJuego == JUEGO_FIN || estadoJuego == JUEGO_FALLA ||
+        estadoJuego == JUEGO_PAUSA) {
+      enviarNACK(seqPi, "transicion_no_permitida"); return;
+    }
+
+    bool cambioVentana = (nuevoRID != ridActual || nuevoARM != armActual);
+    if (cambioVentana) {
+      limpiarReady();
+      numeroGolpe = 0;
+      limpiarColaGolpes();
+    }
+    ridActual = nuevoRID;
+    armActual = nuevoARM;
+    armAnteriorPausa = "";
+    estadoJuego = JUEGO_RONDA_LISTA;
+    actualizarIndicadorReady();
+
+  } else if (nuevoEstado == "corriendo") {
+    if (!ventanaValida(nuevoRID, nuevoARM)) {
+      enviarNACK(seqPi, "arm_invalido"); return;
+    }
+
+    if (estadoJuego == JUEGO_PAUSA) {
+      // Reanudacion: mismo RID, ARM nuevo y contador N desde cero.
+      if (nuevoRID != ridActual || nuevoARM == armAnteriorPausa) {
+        enviarNACK(seqPi, "ventana_reanudacion_invalida"); return;
+      }
+      ridActual = nuevoRID;
+      armActual = nuevoARM;
+      numeroGolpe = 0;
+      limpiarColaGolpes();
+      limpiarReady();
+      estadoJuego = JUEGO_CORRIENDO;
+      armAnteriorPausa = "";
+      Serial.println("REANUDACION ACEPTADA: NUEVO ARM, N=0");
+
+    } else {
+      // Inicio normal: ronda_lista -> corriendo conserva RID y ARM.
+      if (estadoJuego != JUEGO_RONDA_LISTA ||
+          ridActual != nuevoRID || armActual != nuevoARM) {
+        enviarNACK(seqPi, "ventana_no_coincide"); return;
+      }
+      estadoJuego = JUEGO_CORRIENDO;
+    }
+    actualizarIndicadorReady();
+
+  } else if (nuevoEstado == "pausa") {
+        if (nuevoARM != "" || !esHexadecimal(nuevoRID, 16) ||
+        (ridActual != "" && nuevoRID != ridActual) ||
+        estadoJuego == JUEGO_FIN) {
+      enviarNACK(seqPi, "datos_pausa_invalidos"); return;
+    }
+
+    // Una pausa repetida no debe borrar el ARM anterior.
+    if (estadoJuego != JUEGO_PAUSA) {
+      armAnteriorPausa = armActual;
+    }
+    ridActual = nuevoRID;
+    desarmarPutter(JUEGO_PAUSA, true);
+    limpiarColaGolpes();
+    Serial.println("PUTTER EN PAUSA: RID CONSERVADO, ARM VACIO");
+
+  } else if (nuevoEstado == "fin") {
+    if (nuevoARM != "" || (ridActual != "" && nuevoRID != ridActual)) {
+      enviarNACK(seqPi, "datos_fin_invalidos"); return;
+    }
+    if (nuevoRID != "") ridActual = nuevoRID;
+    desarmarPutter(JUEGO_FIN, true);
+    armAnteriorPausa = "";
+    limpiarColaGolpes();
+    Serial.println("RONDA FINALIZADA: ESTADO TERMINAL");
+
+  } else if (nuevoEstado == "falla") {
+    if (nuevoARM != "" || (ridActual != "" && nuevoRID != ridActual)) {
+      enviarNACK(seqPi, "datos_falla_invalidos"); return;
+    }
+    if (nuevoRID != "") ridActual = nuevoRID;
+    desarmarPutter(JUEGO_FALLA, true);
+    limpiarColaGolpes();
+
+  } else {
+    enviarNACK(seqPi, "estado_invalido"); return;
+  }
+
+  enviarACK(seqPi);
+  Serial.print("ESTADO PI: ");
+  Serial.println(nuevoEstado);
+}
+
+// -------------------- Procesamiento de mensajes --------------
+
+uint32_t ultimoSeqPi = 0;
+String bootPiActual = "";
+
+void procesarMensajeRX(const String &json) {
+  String tipo = obtenerStringJSON(json, "t");
+  String src = obtenerStringJSON(json, "src");
+  String bootPi = obtenerStringJSON(json, "boot");
+  uint32_t seqPi = obtenerNumeroJSON(json, "seq");
+
+  if (src != "pi" || seqPi == 0 || !esHexadecimal(bootPi, 8)) {
+    Serial.println("MENSAJE PI INVALIDO");
+    return;
+  }
+
+  if (bootPiActual == "") bootPiActual = bootPi;
+  if (bootPi != bootPiActual) {
+    Serial.println("BOOT PI CAMBIO: REQUIERE NUEVO ENLACE");
+    enviarNACK(seqPi, "boot_pi_cambio");
+    return;
+  }
+
+  if (tipo == "ACK") {
+    uint32_t ref = obtenerNumeroJSON(json, "ref");
+
+    if (mensajePendiente && ref == seqPendiente) {
+      bool eraInicio = (ref == seqInicio);
+      mensajePendiente = false;
+      jsonPendiente = "";
+      Serial.print("ACK RECIBIDO: "); Serial.println(ref);
+
+      if (eraInicio && !sesionIniciada) {
+        sesionIniciada = true;
+        linkFault = false;
+        estadoJuego = JUEGO_REPOSO;
+        ultimoRX = millis();
+        Serial.println("SESION ENLACE C INICIADA");
+        if (hayMensajeDiferido) {
+          String diferido = mensajeDiferido;
+          mensajeDiferido = "";
+          hayMensajeDiferido = false;
+          procesarMensajeRX(diferido);
+        }
+      }
+    } else if (ref == seqUltimoInicioAgotado && !sesionIniciada) {
+      // ACK tardio de INICIO: recuperacion segura solo del arranque.
+      linkFault = false;
+      sesionIniciada = true;
+      estadoJuego = JUEGO_REPOSO;
+      ultimoRX = millis();
+      Serial.println("ACK TARDIO DE INICIO ACEPTADO");
+      if (hayMensajeDiferido) {
+        String diferido = mensajeDiferido;
+        mensajeDiferido = "";
+        hayMensajeDiferido = false;
+        procesarMensajeRX(diferido);
+      }
+    }
+    return;
+  }
+
+  if (tipo == "NACK") {
+    uint32_t ref = obtenerNumeroJSON(json, "ref");
+    if (mensajePendiente && ref == seqPendiente) {
+      mensajePendiente = false;
+      jsonPendiente = "";
+      linkFault = true;
+      desarmarPutter(JUEGO_FALLA, true);
+      establecerIndicador(IND_ROJO);
+    }
+    return;
+  }
+
+  // Una orden puede llegar inmediatamente despues de INICIO.
+  // Se conserva hasta recibir el ACK del INICIO, sin rechazarla.
+  if (!sesionIniciada) {
+    if (tipo == "ESTADO_PUTTER" && inicioEnviado) {
+      mensajeDiferido = json;
+      hayMensajeDiferido = true;
+      Serial.println("ESTADO_PUTTER DIFERIDO HASTA ACK DE INICIO");
+    } else {
+      enviarNACK(seqPi, "sesion_no_iniciada");
+    }
+    return;
+  }
+
+  if (seqPi <= ultimoSeqPi) {
+    // Duplicado: se confirma de nuevo, pero no se ejecuta dos veces.
+    if (tipo == "ESTADO_PUTTER" || tipo == "PING" || tipo == "PRUEBA")
+      enviarACK(seqPi);
+    return;
+  }
+  ultimoSeqPi = seqPi;
+  ultimoRX = millis();
+
+  if (tipo == "ESTADO_PUTTER") {
+    procesarEstadoPutter(json, seqPi);
+  } else if (tipo == "PING") {
+    enviarACK(seqPi);
+  } else if (tipo == "PRUEBA") {
+    enviarACK(seqPi);
+    enviarDiagnostico();
+  } else {
+    enviarNACK(seqPi, "orden_desconocida");
+  }
+}
+
+// -------------------- Alineacion / impactos ------------------
+
+bool juegoPermiteArmado() {
+  return estadoJuego == JUEGO_RONDA_LISTA ||
+         estadoJuego == JUEGO_CORRIENDO;
+}
+
+void verificarAlineacion() {
+  if (!calibrado || !bleConnected || !sesionIniciada) return;
+
+  // No permitir READY durante reposo, pausa, fin o falla.
+  if (!juegoPermiteArmado()) {
+    limpiarReady();
+    actualizarIndicadorReady();
+    return;
+  }
+
+  if (millis() - ultimaLectura < INTERVALO_LECTURA) return;
+  ultimaLectura = millis();
+
+  if (!calcularAngulos()) {
+    estadoSistema = ERROR_SENSOR;
+    limpiarReady();
+    establecerIndicador(IND_ROJO);
+    enviarError("IMU_FALLA");
+    Serial.println("ERROR DE LECTURA BMI160");
+    return;
+  }
+
+  float dx = fabs(anguloX - referenciaX);
+  float dy = fabs(anguloY - referenciaY);
+  bool dentro = dx <= TOLERANCIA_X && dy <= TOLERANCIA_Y;
+
+  if (!listo) {
+    if (dentro) {
+      if (tiempoInicioAlineacion == 0) {
+        tiempoInicioAlineacion = millis();
+        Serial.println("ALINEACION DETECTADA");
+      }
+      if (millis() - tiempoInicioAlineacion >= TIEMPO_ALINEACION) {
+        listo = true;
+        tiempoInicioAlineacion = 0;
+        tiempoSalida = 0;
+        Serial.println("SENSOR READY");
+      }
+    } else {
+      tiempoInicioAlineacion = 0;
+    }
+  } else if (dentro) {
+    tiempoSalida = 0;
+  } else {
+    if (tiempoSalida == 0) {
+      tiempoSalida = millis();
+      Serial.println("FUERA DE TOLERANCIA");
+    }
+    if (millis() - tiempoSalida >= TIEMPO_SALIDA) {
+      listo = false;
+      tiempoSalida = 0;
+      tiempoInicioAlineacion = 0;
+      Serial.println("SENSOR NOT READY");
+    }
+  }
+
+  actualizarLEDIntegrado();
+  actualizarIndicadorReady();
+}
+
+// -------------------- Cola de golpes ------------------------
+
+bool agregarGolpe(uint32_t n) {
+  if (cantidadGolpes >= 16) return false;
+  colaGolpes[colaGolpesFin] = n;
+  colaGolpesFin = (colaGolpesFin + 1) % 16;
+  cantidadGolpes++;
+  return true;
+}
+
+void enviarGolpeEnCola() {
+  if (cantidadGolpes == 0 || mensajePendiente ||
+      !bleConnected || linkFault || !sesionIniciada) return;
+
+  if (!juegoPermiteArmado() || !ventanaValida(ridActual, armActual)) {
+    limpiarColaGolpes();
+    return;
+  }
+
+  uint32_t n = colaGolpes[cabezaGolpes];
+  String datos = "{\"rid\":\"" + ridActual +
+    "\",\"arm\":\"" + armActual +
+    "\",\"n\":" + String(n) + "}";
+
+  if (enviarCritico(construirMensaje("GOLPE", datos))) {
+    cabezaGolpes = (cabezaGolpes + 1) % 16;
+    cantidadGolpes--;
+  }
+}
+
+void procesarImpactos() {
+  if (!bleConnected || !calibrado || !sesionIniciada) {
+    impactoPendiente = false;
+    return;
+  }
+  if (!impactoPendiente) return;
+
+  impactoPendiente = false;
+  unsigned long ahora = millis();
+  if (ahora - ultimoImpacto < BLOQUEO_IMPACTO) return;
+  ultimoImpacto = ahora;
+
+  if (!juegoPermiteArmado() || !listo || linkFault) {
+    Serial.println("IMPACTO BLOQUEADO");
+    return;
+  }
+  if (!ventanaValida(ridActual, armActual)) {
+    Serial.println("IMPACTO SIN VENTANA VALIDA");
+    return;
+  }
+
+  numeroGolpe++;
+  if (!agregarGolpe(numeroGolpe)) {
+    Serial.println("COLA DE GOLPES SATURADA");
+    desarmarPutter(JUEGO_FALLA, true);
+    enviarError("COLA_SATURADA");
+    return;
+  }
+
+  Serial.print("GOLPE VALIDO N: ");
+  Serial.println(numeroGolpe);
+
+  // Conserva el comportamiento previo: nuevo alineamiento despues de cada golpe.
+  limpiarReady();
+  establecerIndicador(IND_AZUL);
+  Serial.println("ESPERANDO NUEVA ALINEACION");
+}
+
+// -------------------- Callbacks BLE -------------------------
+
+class CallbacksServidor : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) override {
+    bleConnected = true;
+    conexionPendiente = true;
+    publicidadActiva = false;
+    Serial.println("RASPBERRY CONECTADA");
+  }
+
+  void onDisconnect(BLEServer *server) override {
+    bleConnected = false;
+    desconexionPendiente = true;
+    Serial.println("BLE DESCONECTADO");
+  }
+};
+
+// -------------------- Inicio BLE / sesion -------------------
+
+void iniciarBLE() {
+  BLEDevice::init(NOMBRE_BLE);
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new CallbacksServidor());
+
+  BLEService *service = pServer->createService(SERVICE_UUID);
+
+  pRX = service->createCharacteristic(RX_UUID, BLECharacteristic::PROPERTY_WRITE);
+  pRX->setCallbacks(new CallbacksRX());
+
+  pTX = service->createCharacteristic(TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  pTX->addDescriptor(new BLE2902());
+
+  service->start();
+
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  advertising->addServiceUUID(SERVICE_UUID);
+  advertising->setScanResponse(true);
+  BLEDevice::startAdvertising();
+
+  publicidadActiva = true;
+  estadoSistema = ESPERANDO_BLE;
+  establecerIndicador(IND_VERDE);
+  Serial.println("BLE ENLACE C INICIADO");
+  Serial.println(NOMBRE_BLE);
+}
+
+void reiniciarSesion() {
+  calibrado = false;
+  listo = false;
+  imuIniciada = false;
+
+  ridActual = "";
+  armActual = "";
+  armAnteriorPausa = "";
+  numeroGolpe = 0;
+  limpiarColaGolpes();
+
+  mensajePendiente = false;
+  jsonPendiente = "";
+  seqPendiente = 0;
+  seqInicio = 0;
+  seqUltimoInicioAgotado = 0;
+  reintentos = 0;
+
+  inicioEnviado = false;
+  sesionIniciada = false;
+  linkFault = false;
+
+  bootID = "";
+  secuencia = 0;
+  frameID = 0;
+  ultimoSeqPi = 0;
+  bootPiActual = "";
+
+  impactoPendiente = false;
+  rxEnProceso = false;
+  rxMensajeListo = false;
+  rxBuffer = "";
+  jsonRecibido = "";
+  mensajeDiferido = "";
+  hayMensajeDiferido = false;
+
+  tiempoInicioAlineacion = 0;
+  tiempoSalida = 0;
+  ultimaLectura = 0;
+  ultimoLatido = 0;
+  ultimoRX = millis();
+
+  controlarLEDIntegrado(false);
+  estadoSistema = ESPERANDO_BLE;
+  estadoJuego = JUEGO_REPOSO;
+  establecerIndicador(IND_VERDE);
+}
+
+// -------------------- Setup / Loop --------------------------
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println(" PUTT SENSOR v2.2 ENLACE C");
+  Serial.println("================================");
+
+  pinMode(PIN_IMPACTO, INPUT_PULLDOWN);
+  pinMode(LED_INTEGRADO, OUTPUT);
+  pinMode(LED_ROJO, OUTPUT);
+  pinMode(LED_VERDE, OUTPUT);
+  pinMode(LED_AZUL, OUTPUT);
+
+  controlarLEDIntegrado(false);
+  establecerIndicador(IND_NARANJA);
+
+  attachInterrupt(digitalPinToInterrupt(PIN_IMPACTO), detectarImpacto, RISING);
+
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(100000);
+
+  iniciarBLE();
+}
+
+void loop() {
+  actualizarDestellos();
+
+  if (desconexionPendiente) {
+    desconexionPendiente = false;
+    reiniciarSesion();
+    Serial.println("SESION BLE REINICIADA");
+  }
+
+  if (!bleConnected && !publicidadActiva) {
+    BLEDevice::startAdvertising();
+    publicidadActiva = true;
+    establecerIndicador(IND_VERDE);
+  }
+
+  if (conexionPendiente) {
+    conexionPendiente = false;
+    reiniciarSesion();
+    bootID = crearBootID();
+    tiempoConexion = millis();
+    estadoSistema = CALIBRANDO_IMU;
+    establecerIndicador(IND_AZUL);
+    Serial.print("BOOT: ");
+    Serial.println(bootID);
+  }
+
+  if (!bleConnected) {
+    controlarLEDIntegrado(false);
+    delay(5);
+    return;
+  }
+
+  if (!inicioEnviado && millis() - tiempoConexion >= 700) {
+    enviarInicio();
+  }
+
+  if (rxMensajeListo) {
+    rxMensajeListo = false;
+    String recibido = jsonRecibido;
+    Serial.print("RX JSON: ");
+    Serial.println(recibido);
+    procesarMensajeRX(recibido);
+  }
+
+  if (rxEnProceso && millis() - tiempoRX > 1000) {
+    rxEnProceso = false;
+    rxBuffer = "";
+    Serial.println("RX FRAGMENTO DESCARTADO");
+  }
+
+  revisarReintentos();
+
+  if (linkFault) {
+    controlarLEDIntegrado(false);
+    establecerIndicador(IND_ROJO);
+    delay(5);
+    return;
+  }
+
+  // Inicializacion de IMU. imuIniciada es global y se reinicia al desconectar.
+  if (estadoSistema == CALIBRANDO_IMU && !calibrado) {
+    if (!imuIniciada) {
+      if (iniciarBMI160()) {
+        imuIniciada = true;
+        iniciarCalibracion();
+      } else {
+        estadoSistema = ERROR_SENSOR;
+        establecerIndicador(IND_ROJO);
+        enviarError("IMU_FALLA");
+      }
+    }
+
+    if (estadoSistema == CALIBRANDO_IMU) actualizarCalibracion();
+    delay(2);
+    return;
+  }
+
+  if (estadoSistema == ERROR_SENSOR) {
+    limpiarReady();
+    establecerIndicador(IND_ROJO);
+    delay(5);
+    return;
+  }
+
+  if (estadoSistema == OPERANDO) {
+    verificarAlineacion();
+    procesarImpactos();
+    enviarGolpeEnCola();
+    enviarLatido();
+    actualizarLEDIntegrado();
+    actualizarIndicadorReady();
+  }
+
+  // Supervisar ausencia de trafico despues de establecer sesion.
+  if (sesionIniciada && ultimoRX != 0 && millis() - ultimoRX > 3500) {
+    Serial.println("TIMEOUT: SIN TRAFICO VALIDO DE RASPBERRY");
+    linkFault = true;
+    desarmarPutter(JUEGO_FALLA, true);
+    establecerIndicador(IND_ROJO);
+  }
+
+  delay(2);
+}
